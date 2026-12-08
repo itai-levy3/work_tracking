@@ -108,6 +108,13 @@ export interface WorkHour {
    * display against that reduced target instead of the day's normal full target.
    */
   overtimeTargetHours?: number;
+  /**
+   * Set from the in-shift button "אני יודע שאעשה יותר מ-4 שעות נוספות היום". Without it, a shift
+   * still open more than 4 hours past the day's target is closed automatically (see
+   * autoCloseOverrunShifts). With it, the shift stays open for the rest of that day and is only
+   * closed automatically once the day itself has passed.
+   */
+  allowLongOvertime?: boolean;
 }
 
 /** One category-slice of a "mixed day" (יום מגוון). Only ever read when WorkHour.dayParts is set. */
@@ -1760,6 +1767,92 @@ export const upsertWorkHour = (workHour: WorkHour) => {
   }
   writeData(data);
   void pushWorkHour(workHour);
+};
+
+/** How far past the day's target an open shift may run before it is closed automatically. */
+export const AUTO_CLOSE_OVERTIME_HOURS = 4;
+
+const hmToMinutes = (t: string): number => {
+  const [h, m] = t.split(":").map(Number);
+  return h * 60 + m;
+};
+const minutesToHM = (mins: number): string =>
+  `${String(Math.floor(mins / 60)).padStart(2, "0")}:${String(mins % 60).padStart(2, "0")}`;
+
+/**
+ * Closes clock-ins that were left open, so a day never stays unreported with the clock running.
+ *
+ * An open shift is closed when it has run more than AUTO_CLOSE_OVERTIME_HOURS past the day's
+ * target (or, for an earlier date, simply because that day is over). The day is then reported as
+ * exactly its target hours: the running segment's end is set to start + whatever is left of the
+ * target. The user can edit the real times afterwards.
+ *
+ * A day marked allowLongOvertime is not closed while it is still today; once the day has passed
+ * it is closed the same way. A day with no target at all (part-time with no planned hours) has
+ * nothing to report, so it is left alone.
+ *
+ * Returns the dates that were closed.
+ */
+export const autoCloseOverrunShifts = (settings: UserSettings, now: Date = new Date()): string[] => {
+  const data = readData();
+  const today = localDateKey(now.getFullYear(), now.getMonth(), now.getDate());
+  const nowMinutes = now.getHours() * 60 + now.getMinutes();
+  const closed: string[] = [];
+
+  for (const entry of data.workHours) {
+    const status = entry.status || "worked";
+    if (status !== "worked" || !entry.start_time || entry.end_time || entry.dayParts) continue;
+    if (entry.date > today) continue;
+
+    const target = entry.oneTimePlannedHours || entry.overtimeTargetHours || getEffectiveDailyTarget(entry.date, entry, settings);
+    if (!target || target <= 0) continue;
+
+    const segments: NonNullable<WorkHour["segments"]> =
+      entry.segments && entry.segments.length > 0
+        ? entry.segments
+        : [{ start: entry.start_time, end: null, evening: entry.evening }];
+    const running = segments[segments.length - 1];
+    const priorTotal = segments.slice(0, -1).reduce((s, seg) => s + calcHoursBetween(seg.start, seg.end), 0);
+    const runningStart = hmToMinutes(running.start);
+
+    const isPastDay = entry.date < today;
+    if (!isPastDay) {
+      if (entry.allowLongOvertime) continue;
+      const elapsed = priorTotal + Math.max(0, nowMinutes - runningStart) / 60;
+      if (elapsed <= target + AUTO_CLOSE_OVERTIME_HOURS) continue;
+    }
+
+    // End the running segment so the whole day adds up to the target (never past 23:59).
+    const remainingMinutes = Math.max(0, Math.round((target - priorTotal) * 60));
+    const end = minutesToHM(Math.min(runningStart + remainingMinutes, 23 * 60 + 59));
+    const newSegments = segments.map((seg, i) => (i === segments.length - 1 ? { ...seg, end } : seg));
+    const totalHours = newSegments.reduce((s, seg) => s + calcHoursBetween(seg.start, seg.end), 0);
+
+    let updated: WorkHour;
+    if (entry.overtimeTargetHours !== undefined) {
+      // "חול המועד" day: close it the same way clocking out does — the work part plus the
+      // automatic חג remainder of the normal daily target.
+      const fullTarget = getEffectiveDailyTarget(entry.date, entry, settings);
+      const holidayHours = Math.max(0, fullTarget - entry.overtimeTargetHours);
+      updated = {
+        ...entry,
+        end_time: null,
+        start_time: null,
+        segments: undefined,
+        status: undefined,
+        hours_worked: totalHours + holidayHours,
+        dayParts: [
+          { id: "chm-worked", category: "worked", hours: totalHours, start: newSegments[0].start, end },
+          { id: "chm-holiday", category: "holiday", hours: holidayHours },
+        ],
+      };
+    } else {
+      updated = { ...entry, end_time: end, hours_worked: totalHours, segments: newSegments };
+    }
+    upsertWorkHour(updated);
+    closed.push(entry.date);
+  }
+  return closed;
 };
 
 export const deleteWorkHourByDate = (date: string) => {

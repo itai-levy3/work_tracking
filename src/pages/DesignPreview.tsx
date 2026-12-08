@@ -24,6 +24,8 @@ import {
   upsertWorkHour,
   UserSettings,
   WorkHour,
+  autoCloseOverrunShifts,
+  AUTO_CLOSE_OVERTIME_HOURS,
 } from "@/lib/localData";
 import { CholHamoedModal } from "./design-preview/CholHamoedModal";
 import { buildDayMessage, isFinishedDay } from "@/lib/dayMessages";
@@ -67,6 +69,12 @@ export default function DesignPreview() {
   const [quickMarkKind, setQuickMarkKind] = useState<"vacation" | "sick" | "holiday" | "off" | null>(null);
   const [cholHamoedOpen, setCholHamoedOpen] = useState(false);
 
+  const notifyAutoClosed = (dates: string[]) => {
+    if (dates.length === 0) return;
+    const label = dates.map((d) => d.split("-").reverse().slice(0, 2).join("/")).join(", ");
+    toast.info(`השעון נסגר אוטומטית (${label}) ודווחו שעות היעד של היום. אפשר לערוך את השעות ביומן.`, { duration: 8000 });
+  };
+
   const loadMonth = (month: Date, s?: UserSettings) => {
     const hrs = getWorkHoursForMonth(month.getFullYear(), month.getMonth());
     setWorkHours(hrs || []);
@@ -88,6 +96,7 @@ export default function DesignPreview() {
       const s = getSettings();
       setSettings(s);
       setFirstName(getProfileFirstName());
+      notifyAutoClosed(autoCloseOverrunShifts(s));
       loadMonth(currentMonth, s);
       setLoading(false);
 
@@ -122,6 +131,21 @@ export default function DesignPreview() {
     const id = setInterval(() => setTick((t) => t + 1), 1000);
     return () => clearInterval(id);
   }, [isClockedIn]);
+
+  // While a shift is open, check every 30s whether it ran more than 4 hours past the day's target
+  // and should be closed automatically (see autoCloseOverrunShifts).
+  useEffect(() => {
+    if (!isClockedIn || !settings) return;
+    const id = setInterval(() => {
+      const closed = autoCloseOverrunShifts(settings);
+      if (closed.length > 0) {
+        notifyAutoClosed(closed);
+        loadMonth(currentMonth, settings);
+      }
+    }, 30000);
+    return () => clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isClockedIn, settings, currentMonth]);
 
   const refresh = () => {
     if (!settings) return;
@@ -472,6 +496,18 @@ export default function DesignPreview() {
     setTimeout(() => setActionPopup(null), 2200);
   };
 
+  const toggleAllowLongOvertime = () => {
+    if (!todayEntry) return;
+    const next = !todayEntry.allowLongOvertime;
+    upsertWorkHour({ ...todayEntry, allowLongOvertime: next || undefined });
+    refresh();
+    toast.success(
+      next
+        ? "השעון לא ייסגר אוטומטית היום. זכור לסגור אותו ביציאה."
+        : `השעון ייסגר אוטומטית אחרי ${AUTO_CLOSE_OVERTIME_HOURS} שעות נוספות.`
+    );
+  };
+
   const openDayModal = (date: Date, entry: WorkHour | undefined) => {
     setDayModalDate(date);
     setDayModalEntry(entry);
@@ -729,6 +765,28 @@ export default function DesignPreview() {
               <span className="text-[18px] font-bold text-white relative z-10">נכנסתי עכשיו</span>
             </button>
           </div>
+          {isClockedIn && !isOpenStopwatch && (
+            <button
+              type="button"
+              onClick={toggleAllowLongOvertime}
+              aria-pressed={!!todayEntry?.allowLongOvertime}
+              className="lh-rise -mt-4 mx-auto flex items-center gap-2 pl-4 pr-2 py-1.5 rounded-full border active:scale-[0.96] transition-transform"
+              style={
+                todayEntry?.allowLongOvertime
+                  ? { background: "#7639FF", borderColor: "#7639FF", color: "#fff" }
+                  : { background: "rgba(255,255,255,0.7)", borderColor: "rgba(118,57,255,0.25)", color: "#46464f" }
+              }
+            >
+              <span className="text-[12.5px] font-bold">
+                {todayEntry?.allowLongOvertime
+                  ? "יותר מ-4 שעות נוספות היום · השעון לא ייסגר לבד"
+                  : "אני יודע שאעשה יותר מ-4 שעות נוספות היום"}
+              </span>
+              <span className="material-symbols-outlined" aria-hidden="true" style={{ fontSize: 18, fontVariationSettings: todayEntry?.allowLongOvertime ? "'FILL' 1" : "'FILL' 0" }}>
+                {todayEntry?.allowLongOvertime ? "check_circle" : "more_time"}
+              </span>
+            </button>
+          )}
           {!isClockedIn && settings.evening_shift_enabled && (
             <button
               onClick={() => (new Date().getHours() < 12 ? setEveningConfirmOpen(true) : handleClockIn(true))}

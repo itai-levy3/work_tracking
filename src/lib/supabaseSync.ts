@@ -163,6 +163,7 @@ const toDbWorkHour = (w: WorkHour, userId: string) => ({
   one_time_planned_hours: w.oneTimePlannedHours ?? null,
   day_parts: w.dayParts ?? null,
   overtime_target_hours: w.overtimeTargetHours ?? null,
+  allow_long_overtime: w.allowLongOvertime ?? null,
 });
 
 // Postgres' time columns round-trip as "HH:MM:SS" — trim to "HH:MM" to match what the app itself
@@ -187,6 +188,7 @@ const fromDbWorkHour = (row: any): WorkHour => ({
   oneTimePlannedHours: row.one_time_planned_hours != null ? Number(row.one_time_planned_hours) : undefined,
   dayParts: row.day_parts ?? undefined,
   overtimeTargetHours: row.overtime_target_hours != null ? Number(row.overtime_target_hours) : undefined,
+  allowLongOvertime: row.allow_long_overtime ?? undefined,
 });
 
 export const pushWorkHour = async (workHour: WorkHour): Promise<void> => {
